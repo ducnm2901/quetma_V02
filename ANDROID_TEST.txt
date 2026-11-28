@@ -1,0 +1,3 @@
+iPhone: index.html or Scanner.html (original bytes unchanged).
+Android test: Android.html or AndroidScanner.html, open directly in Chrome HTTPS and press Thu lai.
+No physical device test performed. If failure, capture exact error displayed.

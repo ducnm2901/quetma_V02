@@ -1,4 +1,2 @@
-# Quet ma V03 – Android / iOS compatibility
-Deploy both HTML files on HTTPS. Main entry: index.html (includes Quagga2 Codabar and OCR fallback from original). Scanner.html retains its original feature set.
-Changes: rear camera preference, progressive camera constraints fallback, independent ZXing primary decoder, optional native crop decoder, 12 FPS, 720p preferred, serialized camera cleanup, camera switching and resize fixes.
-Test on Android Chrome and iOS Safari with camera permission enabled; test QR, EAN-13, Code 128, Codabar (index.html), switching, background/foreground and image upload. Physical-device testing has not been performed.
+# Quetma V04 — Camera auto detection
+Deploy both HTML files to HTTPS hosting. Open index.html in Chrome Android or Safari iOS. Grant camera permission. The browser chooses the rear camera using facingMode; manual switching remains available. ZXing scans the full frame, native BarcodeDetector and Quagga2 are supplemental. Two matching ZXing reads within 5 seconds remain required. Existing input, saving and OCR logic preserved. Dependencies are external CDN scripts and require internet. JavaScript syntax checked; physical-device tests not performed. If camera opens but does not decode, test a known QR/EAN code and the existing photo scan feature, then report browser, phone model, and barcode type.

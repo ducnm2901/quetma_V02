@@ -7,6 +7,7 @@
   <title>Quét Mã Thẻ — Live</title>
   <script src="https://cdn.tailwindcss.com/3.4.16"></script>
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.8.4/dist/quagga.min.js"></script>
   <!-- OCR: đọc dải số in dưới mã vạch. Chỉ tải worker/core/dữ liệu ở lần dùng đầu tiên. -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
   <style>
@@ -30,7 +31,7 @@
     .vf { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 10; }
     /* Kích thước khung ngắm phải TRÙNG với vùng giải mã: computeQrbox() = 88% x 40%
        (min/max chỉ để chặn trường hợp khung quá thấp/quá cao, không được lệch nhiều). */
-    .vf-box { width: 88%; max-width: 460px; height: 40%; min-height: 84px; max-height: 280px; position: relative; transition: all 0.25s ease; box-shadow: 0 0 0 9999px rgba(0,0,0,0.38); border-radius: 16px; }
+    .vf-box { width: 88%; max-width: 460px; height: 65%; min-height: 84px; max-height: 280px; position: relative; transition: all 0.25s ease; box-shadow: none; border-radius: 16px; }
     .vf-box::before, .vf-box::after, .vf-bl, .vf-br { content: ''; position: absolute; width: 28px; height: 28px; border-color: #22d3ee; border-style: solid; }
     .vf-box::before { top: 0; left: 0; border-width: 4px 0 0 4px; border-radius: 14px 0 0 0; }
     .vf-box::after { top: 0; right: 0; border-width: 4px 4px 0 0; border-radius: 0 14px 0 0; }
@@ -319,6 +320,8 @@ const state = {
   cameras: [],
   camIndex: -1,
   selectedDeviceId: null,
+  manualDeviceId: null,
+  lastDecodedAt: 0,
   cameraStopPromise: null,
   facingMode: 'environment',
   scanning: false,
@@ -350,6 +353,7 @@ const state = {
   bdCropCanvas: null,   // canvas dùng lại cho bản crop (tránh cấp phát mỗi frame)
   bdBusy: false,        // đang giải mã 1 frame crop
   bdLastAt: 0,
+  codabarCanvas: null, codabarLastAt: 0, codabarCalls: 0,
   zoom: { min: 1, max: 1, step: 0.1, value: 1, supported: false },  // zoom quang của camera
   /* ── OCR ── */
   ocrWorker: null,
@@ -772,16 +776,15 @@ function cameraErrorMessage(err) {
     return '⚠️ Camera đang bị ứng dụng khác chiếm dụng. Đóng ứng dụng đó rồi thử lại.';
   }
   if (/HTTPS|secure/i.test(msg)) return msg;
+  if (/thư viện|trình duyệt không hỗ trợ/i.test(msg)) return msg;
   return '⚠️ Không mở được camera. Bấm "Thử lại" hoặc kiểm tra kết nối.';
 }
 
-async function startScanner(target, constraints) {
+async function startScanner(target) {
   const scanner = buildCameraScanner();
   const config = {
     fps: CAMERA_FPS,
-    qrbox: computeQrbox,
     disableFlip: false,
-    videoConstraints: constraints,
     experimentalFeatures: { useBarCodeDetectorIfSupported: false }
   };
   await scanner.start(target, config, onScanSuccess, function () {});
@@ -792,13 +795,14 @@ async function startScanner(target, constraints) {
     const track = video.srcObject && video.srcObject.getVideoTracks()[0];
     const settings = track && track.getSettings ? track.getSettings() : {};
     if (settings.deviceId) state.selectedDeviceId = settings.deviceId;
-    if (settings.facingMode) state.facingMode = settings.facingMode;
+    // Keep requested facing mode separate from actual hardware selection.
+    video.setAttribute("webkit-playsinline", "");
   }
   state.scanning = true;
   state.paused = false;
   state.wasLive = true;
   $('cam-stage').classList.add('live');
-  await tuneRunningTrack();
+  tuneRunningTrack().then(updateZoomUI).catch(console.warn);
   updateZoomUI();
   setCamBadge('live');
   setHint(hasNativeDetector()
@@ -812,9 +816,75 @@ async function startScanner(target, constraints) {
    chục pixel → đọc rất chậm. Ở đây ta tự cắt đúng vùng khung ngắm, phóng to 3 lần
    rồi đưa cho BarcodeDetector gốc của máy. Bản phóng to giúp đọc trúng ngay lần đầu,
    nhờ đó bỏ được bước "phải đọc trùng 2 lần". */
+const CODABAR_MIN_GAP_MS = 1200;
+const CODABAR_MAX_W = 640;
+function quaggaReady() {
+  return typeof Quagga !== 'undefined' && Quagga && typeof Quagga.decodeSingle === 'function';
+}
+
+/** Vẽ lại canvas ở bề rộng tối đa maxW (không phóng to) cho Quagga chạy nhanh */
+function shrinkCanvas(src, maxW) {
+  if (!src || !src.width || !src.height) return null;
+  const k = Math.min(1, maxW / src.width);
+  if (k >= 0.999) return src;
+  const out = state.codabarCanvas || (state.codabarCanvas = document.createElement('canvas'));
+  out.width = Math.max(1, Math.round(src.width * k));
+  out.height = Math.max(1, Math.round(src.height * k));
+  const ctx = out.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, 0, 0, out.width, out.height);
+  return out;
+}
+
+/**
+ * Đọc DUY NHẤT Codabar trên một canvas bằng Quagga2.
+ * @param {HTMLCanvasElement} src  ảnh nguồn
+ * @param {boolean} locate         true = dò vị trí mã (chậm gấp đôi, cứu mã nghiêng)
+ * @returns {Promise<{text:string, format:string}|null>}
+ */
+async function decodeCodabarOnce(src, locate) {
+  if (!quaggaReady()) return null;
+  const canvas = shrinkCanvas(src, CODABAR_MAX_W);
+  if (!canvas) return null;
+  let url;
+  try { url = canvas.toDataURL('image/jpeg', 0.85); } catch (_) { return null; }
+  try {
+    const res = await Quagga.decodeSingle({
+      src: url,
+      numOfWorkers: 0,          // decodeSingle luôn chạy đồng bộ trên main thread
+      locate: !!locate,
+      inputStream: { size: 900 },
+      decoder: { readers: ['codabar_reader'], multiple: false }
+    });
+    const cr = res && res.codeResult;
+    if (cr && cr.code) return { text: String(cr.code), format: 'CODABAR' };
+  } catch (_) { /* ảnh không có Codabar → bỏ qua */ }
+  return null;
+}
+
+/**
+ * Dự phòng cuối khi quét camera (có giới hạn tần suất).
+ * Nhận hàm tạo canvas để KHÔNG cắt ảnh ở mỗi frame khi chưa tới lượt thử.
+ * locate:false nhanh gấp đôi và đủ khi người dùng đưa mã nằm ngang giữa khung;
+ * cứ 3 lần lại bật locate:true một lần để cứu trường hợp cầm máy hơi nghiêng.
+ */
+async function decodeCodabarLive(makeCanvas) {
+  if (!quaggaReady()) return null;
+  const now = Date.now();
+  if (now - state.codabarLastAt < CODABAR_MIN_GAP_MS) return null;
+  state.codabarLastAt = now;
+  state.codabarCalls++;
+  const src = typeof makeCanvas === 'function' ? makeCanvas() : makeCanvas;
+  if (!src) return null;
+  return decodeCodabarOnce(src, state.codabarCalls % 3 === 0);
+}
+
+
 function startFastLoop() {
   if (state.bdLoop) return;
-  if (!makeBarcodeDetector()) return;   // máy không có BarcodeDetector → để ZXing làm việc
+  if (!makeBarcodeDetector() && !quaggaReady()) return;   // máy không có BarcodeDetector → để ZXing làm việc
   state.bdLoop = true;
   state.bdGen++;
   const gen = state.bdGen;
@@ -867,8 +937,8 @@ function cropViewfinder(scale) {
 
 /** Giải mã một frame, trả về { text, format } hoặc null */
 async function detectCropOnce(scale) {
-  const canvas = cropViewfinder(scale);
-  if (!canvas) return null;
+  const canvas = scale === 0 ? document.querySelector("#reader video") : cropViewfinder(scale);
+  if (!canvas || (scale === 0 && canvas.readyState < 2)) return null;
   try {
     const found = await state.bd.detect(canvas);
     if (found && found.length) return { text: found[0].rawValue, format: found[0].format };
@@ -878,14 +948,20 @@ async function detectCropOnce(scale) {
 
 async function fastDetectOnce() {
   const now = Date.now();
-  if (state.bdBusy || now - state.bdLastAt < 90) return;
+  if (state.bdBusy || now - state.bdLastAt < 350 || now - state.lastDecodedAt < 1200) return;
+  const generation = state.bdGen;
   state.bdBusy = true;
   state.bdLastAt = now;
   try {
     // frame gốc trước (gần như không tốn gì), rồi mới tới bản phóng to
-    let hit = await detectCropOnce(1);
-    if (!hit) hit = await detectCropOnce(CROP_SCALE_1D);
-    if (hit && state.scanning && !state.paused && !document.hidden) handleDecoded(hit.text, { result: { format: { formatName: hit.format } } }, false);
+    let hit = null;
+    if (state.bd) {
+      hit = await detectCropOnce(1);
+      if (!hit) hit = await detectCropOnce(0);
+      if (!hit) hit = await detectCropOnce(CROP_SCALE_1D);
+    }
+    if (!hit) hit = await decodeCodabarLive(() => cropViewfinder(1));
+    if (hit && generation === state.bdGen && state.scanning && !state.paused && !document.hidden) handleDecoded(hit.text, { result: { format: { formatName: hit.format } } }, false);
   } finally {
     state.bdBusy = false;
   }
@@ -902,6 +978,9 @@ async function stopScannerInternal() {
   state.scanning = false;
   state.paused = false;
   state.torchOn = false;
+  state.pendingCode = "";
+  state.pendingCount = 0;
+  state.lastDecodedAt = 0;
   stopFastLoop();
   const btn = $('btn-torch');
   if (btn) { btn.classList.remove('on'); btn.classList.add('hidden'); }
@@ -944,17 +1023,20 @@ async function initScanner() {
     if (!window.isSecureContext) throw new Error('Trang phải chạy trên HTTPS thì trình duyệt mới cho dùng camera.');
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Trình duyệt không hỗ trợ camera. Hãy mở bằng Chrome hoặc Safari.');
     if (state.cameraStopPromise) await state.cameraStopPromise;
-    const facing = {facingMode: state.facingMode};
-    const preferred = state.selectedDeviceId ? {deviceId:{exact:state.selectedDeviceId}} : facing;
-    const attempts = [
-      [preferred, Object.assign({}, preferred, {width:{ideal:CAMERA_IDEAL_W},height:{ideal:CAMERA_IDEAL_H}})],
-      [preferred, preferred],
-      [facing, facing],
-      [{facingMode:state.facingMode}, {width:{ideal:640},height:{ideal:480}}]
-    ];
+    // Let the browser select the physical rear camera; no forced resolution.
+    const facing = state.facingMode || 'environment';
+    const attempts = [];
+    if (state.manualDeviceId) attempts.push(state.manualDeviceId);
+    attempts.push({facingMode:{exact:facing}}, {facingMode:facing});
+    // Camera labels may be unavailable before permission; facingMode remains primary.
+    await refreshCameraList();
+    const rear = state.cameras.filter(c => /back|rear|environment|sau|world/i.test(c.label || '') && !/ultra|telephoto|macro/i.test(c.label || ''));
+    for (const cam of rear) if (!attempts.includes(cam.id)) attempts.push(cam.id);
+    attempts.push({facingMode:{ideal:facing}});
+    for (const cam of state.cameras) if (!attempts.includes(cam.id)) attempts.push(cam.id);
     let last;
-    for (const [target, constraints] of attempts) {
-      try { await startScanner(target, constraints); last = null; break; }
+    for (const target of attempts) {
+      try { await startScanner(target); last = null; break; }
       catch (err) {
         last = err;
         console.warn('Camera fallback:', err);
@@ -980,11 +1062,13 @@ async function switchCameraNext() {
     state.camIndex = (state.camIndex + 1) % state.cameras.length;
     const cam = state.cameras[state.camIndex];
     state.selectedDeviceId = cam.id;
+    state.manualDeviceId = cam.id;
     state.facingMode = /front|trước|truoc|face|user/i.test(cam.label || '') ? 'user' : 'environment';
     const lbl = $('btn-switch-lbl');
     if (lbl) lbl.textContent = 'Cam ' + (state.camIndex + 1) + '/' + state.cameras.length;
   } else {
     state.selectedDeviceId = null;
+    state.manualDeviceId = null;
     state.facingMode = state.facingMode === 'environment' ? 'user' : 'environment';
   }
   await stopCurrentScanner();
@@ -1037,7 +1121,7 @@ function handleDecoded(decodedText, decodedResult, needConfirm) {
   // Native crop results already pass needConfirm=false; ZXing retains confirmation.
 
   if (needConfirm) {
-    if (state.pendingCode === code && now - state.pendingAt < 1500) state.pendingCount++;
+    if (state.pendingCode === code && now - state.pendingAt < 5000) state.pendingCount++;
     else { state.pendingCode = code; state.pendingCount = 1; }
     state.pendingAt = now;
     if (state.pendingCount < REQUIRED_CONFIRM) {
@@ -1067,6 +1151,7 @@ function handleDecoded(decodedText, decodedResult, needConfirm) {
 
 function onScanSuccess(decodedText, decodedResult) {
   if (!state.scanning || state.paused || document.hidden) return;
+  state.lastDecodedAt = Date.now();
   handleDecoded(decodedText, decodedResult, true);
 }
 

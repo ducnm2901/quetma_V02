@@ -1,0 +1,1 @@
+V02.2: base V02 original. Android uses separate Html5Qrcode start with facingMode or camera ID, no custom videoConstraints or qrbox. iOS original scanning path, additional error details only. Physical testing required. If embedded browser blocks camera, open HTTPS link in Safari/Chrome. Original backend and UI retained.

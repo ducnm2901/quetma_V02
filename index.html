@@ -337,11 +337,10 @@ const OCR_ROI_H_RATIO   = 0.22;   // bề cao dải số cần cắt, tính theo
 const OCR_PSM           = '7';    // 7 = coi ảnh là MỘT dòng chữ
 const OCR_LANGS         = 'eng';  // chỉ chữ số → không cần dữ liệu tiếng Việt (nhẹ hơn 3.8MB)
 
-// V02.1: chỉ kích hoạt hotfix trên Android; iOS giữ nguyên V02.
-const ANDROID_HOTFIX = /Android/i.test(navigator.userAgent || '') ||
-  (navigator.userAgentData && navigator.userAgentData.platform === 'Android');
-let androidSelectedCamera = null;
-let androidStopPending = null;
+// V02.2: only Android uses the new camera path.
+const IS_ANDROID = /Android/i.test(navigator.userAgent || '');
+let androidCameraId = null;
+let androidCameraStop = Promise.resolve();
 const state = {
   scanner: null,        // Html5Qrcode dùng cho camera
   fileScanner: null,    // Html5Qrcode riêng cho việc đọc ảnh (tránh xung đột với camera)
@@ -610,7 +609,7 @@ function buildCameraScanner() {
       Html5QrcodeSupportedFormats.QR_CODE
     ],
     // Dùng BarcodeDetector gốc của điện thoại (Android/Chrome): nhanh & chính xác hơn ZXing rất nhiều
-    useBarCodeDetectorIfSupported: !ANDROID_HOTFIX
+    useBarCodeDetectorIfSupported: !IS_ANDROID
   });
   return state.scanner;
 }
@@ -641,6 +640,7 @@ function makeBarcodeDetector() {
 
 /** Máy có BarcodeDetector gốc không? (có thì chỉ cần đọc trúng 1 lần, khỏi chờ xác nhận) */
 function hasNativeDetector() {
+  if (IS_ANDROID) return false;
   return !!(state.bd || makeBarcodeDetector());
 }
 
@@ -817,11 +817,11 @@ function cameraErrorMessage(err) {
   return '⚠️ Không mở được camera. Bấm "Thử lại" hoặc kiểm tra kết nối.';
 }
 
-async function startScanner(useAspectRatio, androidTarget, androidMinimal) {
+async function startScanner(useAspectRatio) {
   const scanner = buildCameraScanner();
-  const target = androidTarget || ((state.cameras.length && state.camIndex >= 0)
+  const target = (state.cameras.length && state.camIndex >= 0)
     ? { deviceId: { exact: state.cameras[state.camIndex].id } }
-    : { facingMode: state.facingMode });
+    : { facingMode: state.facingMode };
 
   /* ⚠️ QUAN TRỌNG: html5-qrcode chọn camera bằng createVideoConstraints(),
      nhưng mã nguồn của thư viện là `var a = c ? s.videoConstraints : h.createVideoConstraints(t)`
@@ -839,34 +839,11 @@ async function startScanner(useAspectRatio, androidTarget, androidMinimal) {
     }),
     experimentalFeatures: { useBarCodeDetectorIfSupported: true }
   };
-  if (ANDROID_HOTFIX) {
-    config.fps = 12;
-    config.disableFlip = false;
-    config.experimentalFeatures.useBarCodeDetectorIfSupported = false;
-    config.videoConstraints = Object.assign({}, target, androidMinimal ? (Object.keys(target).length ? {} : { width: { ideal: 640 } }) : {
-      width: { ideal: 1280 }, height: { ideal: 720 }
-    });
-  } else if (useAspectRatio) config.aspectRatio = CAMERA_ASPECT;
+  if (useAspectRatio) config.aspectRatio = CAMERA_ASPECT;
 
-  // Tham số cameraIdOrConfig của Html5Qrcode chỉ nhận facingMode dạng chuỗi/exact.
-  // Các ràng buộc ideal thực tế nằm trong videoConstraints.
-  const libraryTarget = ANDROID_HOTFIX && !target.deviceId ? { facingMode: "environment" } : target;
-  await scanner.start(libraryTarget, config, onScanSuccess, function () { /* bỏ qua frame lỗi */ });
+  await scanner.start(target, config, onScanSuccess, function () { /* bỏ qua frame lỗi */ });
 
   state.scanning = true;
-  if (ANDROID_HOTFIX) {
-    const video = document.querySelector('#reader video');
-    const track = video && video.srcObject && video.srcObject.getVideoTracks()[0];
-    const settings = track && track.getSettings ? track.getSettings() : {};
-    if (settings.facingMode) state.facingMode = settings.facingMode;
-    // enumerateDevices không mở thêm một stream khi camera đang chạy.
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      state.cameras = devices.filter(d => d.kind === 'videoinput').map(d => ({ id: d.deviceId, label: d.label }));
-      state.camIndex = state.cameras.findIndex(d => d.id === settings.deviceId);
-    } catch (_) {}
-    console.info('[V02.1 Android] Camera settings:', settings);
-  }
   state.paused = false;
   state.wasLive = true;
   $('cam-stage').classList.add('live');
@@ -909,7 +886,7 @@ async function fastLoopTick(gen) {
     console.warn('Vòng quét nhanh:', err && err.message);
   }
   if (!state.bdLoop || gen !== state.bdGen) return;
-  setTimeout(function () { fastLoopTick(gen); }, ANDROID_HOTFIX ? 350 : 100);   // Android: giảm tải bộ giải mã bổ trợ
+  setTimeout(function () { fastLoopTick(gen); }, 100);   // ~10 lần/giây, đủ nhanh mà không nóng máy
 }
 
 /**
@@ -1086,30 +1063,85 @@ function showInitOverlay(show, message, canRetry) {
   if (msgEl) msgEl.innerHTML = message || 'Đang mở camera…';
 }
 
-async function startAndroidCamera() {
-  if (androidStopPending) await androidStopPending;
-  const rear = { facingMode: { ideal: 'environment' } };
-  const selected = androidSelectedCamera ? { deviceId: { exact: androidSelectedCamera } } : null;
-  const attempts = selected ? [[selected, false], [selected, true], [rear, true], [{}, true]]
-    : [[rear, false], [rear, true], [{}, true]];
+async function androidReleaseCamera() {
+  const reader = $('reader');
+  const streams = reader ? Array.from(reader.querySelectorAll('video')).map(v => v.srcObject) : [];
+  await stopCurrentScanner();
+  streams.forEach(stream => {
+    if (stream && stream.getTracks) stream.getTracks().forEach(t => t.stop());
+  });
+  state.scanner = null;
+  if (reader) reader.replaceChildren();
+}
+
+async function androidOpenCamera() {
+  await androidCameraStop;
+  const attempts = [];
+  if (androidCameraId) attempts.push(androidCameraId);
+  attempts.push({ facingMode: 'environment' }, { facingMode: { exact: 'environment' } });
   let lastError;
-  for (const [target, minimal] of attempts) {
+  const tried = new Set();
+  const errors = [];
+  async function attempt(target) {
+    const key = JSON.stringify(target);
+    if (tried.has(key)) return false;
+    tried.add(key);
     try {
-      await startScanner(false, target, minimal);
-      return;
+      const scanner = buildCameraScanner();
+      await scanner.start(target, {
+        fps: 10,
+        disableFlip: false,
+        experimentalFeatures: { useBarCodeDetectorIfSupported: false }
+      }, onScanSuccess, function () {});
+      return true;
     } catch (err) {
       lastError = err;
-      await stopCurrentScanner();
-      state.scanner = null;
-      console.warn('[V02.1 Android] Camera fallback:', err);
-      if (/NotAllowedError|PermissionDenied|permission denied|not allowed/i.test(String(err))) break;
+      errors.push(String(err && err.message || err));
+      console.warn('[Android camera]', target, err);
+      await androidReleaseCamera();
+      if (/NotAllowedError|PermissionDenied|permission denied|not allowed/i.test(String(err))) throw err;
+      return false;
     }
   }
-  throw lastError;
+  let opened = false;
+  for (const target of attempts) { if (await attempt(target)) { opened = true; break; } }
+  if (!opened) {
+    // Enumerate only after failed attempts; do not open a permission-probe stream.
+    const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const cameras = devices.filter(d => d.kind === 'videoinput' && d.deviceId);
+    cameras.sort((a,b) => Number(/back|rear|environment|sau/i.test(b.label)) - Number(/back|rear|environment|sau/i.test(a.label)));
+    for (const cam of cameras) { if (await attempt(cam.deviceId)) { opened = true; break; } }
+  }
+  if (!opened) throw new Error(errors.join(' | ') || String(lastError || 'No usable camera'));
+  state.scanning = true;
+  state.paused = false;
+  state.wasLive = true;
+  $('cam-stage').classList.add('live');
+  const video = document.querySelector('#reader video');
+  const track = video && video.srcObject && video.srcObject.getVideoTracks()[0];
+  const settings = track && track.getSettings ? track.getSettings() : {};
+  if (settings.facingMode) state.facingMode = settings.facingMode;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    state.cameras = devices.filter(d => d.kind === 'videoinput').map(d => ({ id: d.deviceId, label: d.label }));
+    state.camIndex = state.cameras.findIndex(d => d.id === settings.deviceId);
+    const lbl = $('btn-switch-lbl');
+    if (lbl && state.camIndex >= 0) lbl.textContent = 'Cam ' + (state.camIndex + 1) + '/' + state.cameras.length;
+  } catch (err) { console.warn('[Android enumerate]', err); }
+  await tuneRunningTrack();
+  syncCameraAspect();
+  updateZoomUI();
+  setCamBadge('live');
+  setHint('🎯 Đưa mã vạch / mã QR vào khung ngắm');
+  // Only Html5Qrcode ZXing runs on Android, not the parallel crop loop.
+  if (document.hidden) {
+    await androidReleaseCamera();
+    setCamBadge('pause');
+  }
 }
 
 async function initScanner() {
-  if (ANDROID_HOTFIX && (state.starting || state.scanning)) return;
+  if (IS_ANDROID && (state.starting || state.scanning)) return;
   showInitOverlay(true, 'Đang mở camera quét mã…', false);
   setCamBadge('starting');
   try {
@@ -1122,8 +1154,8 @@ async function initScanner() {
 
     if (!state.starting) {
       state.starting = true;
-      if (ANDROID_HOTFIX) {
-        await startAndroidCamera();
+      if (IS_ANDROID) {
+        await androidOpenCamera();
       } else {
       await refreshCameraList();
       // Lần 1: có aspectRatio 4:3 (khung ngắm cao, dễ quét mã 1D)
@@ -1144,21 +1176,24 @@ async function initScanner() {
     console.error('Html5Qrcode error:', err);
     setCamBadge('error');
     showInitOverlay(true, cameraErrorMessage(err), true);
+    // Preserve original UI but expose exact failure, including embedded browser errors.
+    const detail = $('cam-init-msg');
+    if (detail) detail.textContent = cameraErrorMessage(err) + ' | Chi tiết: ' + String(err && err.message || err);
+
   }
 }
 
 async function switchCameraNext() {
   if (state.starting) { showToast('Đang khởi động camera, chờ một chút…', 'info'); return; }
   showToast('Đang đổi camera…', 'info');
-  if (ANDROID_HOTFIX) {
+  if (IS_ANDROID) {
     state.starting = true;
     try {
       if (state.cameras.length > 1) {
-        const next = (state.camIndex + 1) % state.cameras.length;
-        androidSelectedCamera = state.cameras[next].id;
-      } else { androidSelectedCamera = null; }
-      await stopCurrentScanner();
-      state.scanner = null;
+        androidCameraId = state.cameras[(state.camIndex + 1) % state.cameras.length].id;
+      } else androidCameraId = null;
+      await androidCameraStop;
+      await androidReleaseCamera();
     } finally { state.starting = false; }
     await initScanner();
     return;
@@ -2208,14 +2243,14 @@ window.addEventListener('DOMContentLoaded', function () {
 
 // Ảnh/video đổi kích thước hoặc xoay máy → vùng giải mã phải tính lại
 window.addEventListener('orientationchange', function () { restartAfterResize(); });
-window.addEventListener('resize', function () { if (!ANDROID_HOTFIX) restartAfterResize(); });
+window.addEventListener('resize', function () { restartAfterResize(); });
 
 function restartAfterResize() {
+  if (IS_ANDROID) return;
   if (!state.wasLive) return;
   clearTimeout(state.resizeTimer);
   state.resizeTimer = setTimeout(async function () {
     try {
-      if (ANDROID_HOTFIX && (state.starting || document.hidden)) return;
       await stopCurrentScanner();
       await initScanner();
     } catch (_) {}
@@ -2226,13 +2261,7 @@ function restartAfterResize() {
 document.addEventListener('visibilitychange', function () {
   if (document.hidden) {
     releaseWakeLock();
-    if (state.scanning) {
-      state.wasLive = true;
-      if (ANDROID_HOTFIX) {
-        androidStopPending = stopCurrentScanner().finally(function () { androidStopPending = null; });
-      } else stopCurrentScanner();
-      setCamBadge('pause');
-    }
+    if (state.scanning) { state.wasLive = true; if (IS_ANDROID) androidCameraStop = androidReleaseCamera(); else stopCurrentScanner(); setCamBadge('pause'); }
   } else {
     requestWakeLock();
     if (state.wasLive && !state.scanning && !state.starting) initScanner();

@@ -861,7 +861,7 @@ function startFastLoop() {
   if (state.bdLoop) return;
   // Máy không có BarcodeDetector (VD iPhone) thì ZXing vẫn quét camera, nhưng
   // ZXing không đọc được Codabar → vẫn cần vòng này để chạy dự phòng Quagga2.
-  if (!makeBarcodeDetector() && !quaggaReady()) return;
+  if (!makeBarcodeDetector() && !quaggaLiveReady()) return;
   state.bdLoop = true;
   state.bdGen++;
   const gen = state.bdGen;
@@ -1006,24 +1006,76 @@ function syncCameraAspect() {
   if (video && !video.videoWidth) video.addEventListener('loadedmetadata', apply, { once: true });
 }
 
+/* V02.3: full-frame Quagga fallback, using the verified CameraTest_V2 configuration. */
+let quaggaLiveAt = 0;
+let quaggaPending = null;
+let quaggaLiveBusy = false;
+function quaggaLiveReady() {
+  return typeof Quagga !== 'undefined' && typeof Quagga.decodeSingle === 'function';
+}
+async function quaggaLiveFrame(gen) {
+  if (!quaggaLiveReady() || quaggaLiveBusy || Date.now() - quaggaLiveAt < 450) return null;
+  const video = document.querySelector('#reader video');
+  if (!video || !video.videoWidth || !video.videoHeight || video.readyState < 2) return null;
+  quaggaLiveAt = Date.now();
+  quaggaLiveBusy = true;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0);
+    const src = canvas.toDataURL('image/png');
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Quagga2 timeout')), 8000);
+      const done = r => { clearTimeout(timer); resolve(r); };
+      const fail = e => { clearTimeout(timer); reject(e); };
+      try {
+        const p = Quagga.decodeSingle({src, numOfWorkers:0, locate:true,
+          inputStream:{size:1200}, decoder:{readers:['ean_reader','ean_8_reader','codabar_reader','code_128_reader','code_39_reader','upc_reader','upc_e_reader','i2of5_reader']}}, done);
+        if (p && typeof p.then === 'function') p.then(r => { if (r !== undefined) done(r); }, fail);
+      } catch(e) { fail(e); }
+    });
+    if (gen !== state.bdGen || !state.scanning || state.paused || document.hidden) return null;
+    const cr = result && result.codeResult;
+    if (!cr || !cr.code) return null;
+    const text = String(cr.code), format = cr.format === 'i2of5' ? 'itf' : cr.format;
+    const valid = validateCode(text, format);
+    if (!valid.ok) return null;
+    // Standard EAN/UPC-A: verified checksum permits immediate acceptance.
+    const verified = ((format === 'ean_13' && /^\d{13}$/.test(text)) ||
+      (format === 'ean_8' && /^\d{8}$/.test(text)) ||
+      (format === 'upc_a' && /^\d{12}$/.test(text))) && checkDigitOk(text);
+    // Other 1D types: require two matching reads, allowing slower devices 5 seconds.
+    const now = Date.now();
+    if (!verified && !(quaggaPending && quaggaPending.gen === gen && quaggaPending.text === text && quaggaPending.format === format && now-quaggaPending.at < 5000)) {
+      quaggaPending = {gen,text,format,at:now}; return null;
+    }
+    quaggaPending = null;
+    return {text,format};
+  } catch(e) { console.warn('Quagga live:', e); return null; }
+  finally { quaggaLiveBusy = false; }
+}
+
 async function fastDetectOnce() {
   const now = Date.now();
   if (state.bdBusy || now - state.bdLastAt < 90) return;
   state.bdBusy = true;
   state.bdLastAt = now;
+  const gen = state.bdGen;
   try {
-    // frame gốc trước (gần như không tốn gì), rồi mới tới bản phóng to
     let hit = null;
     if (state.bd) {
       hit = await detectCropOnce(1);
       if (!hit) hit = await detectCropOnce(CROP_SCALE_1D);
     }
-    // Cuối cùng mới thử Codabar (ZXing không đọc được hệ mã này) — có giới hạn tần suất
-    if (!hit) hit = await decodeCodabarLive(function () { return cropViewfinder(1); });
-    if (hit) handleDecoded(hit.text, { result: { format: { formatName: hit.format } } }, false);
-  } finally {
-    state.bdBusy = false;
-  }
+    if (!hit && gen === state.bdGen && state.scanning && !state.paused && !document.hidden) {
+      hit = await quaggaLiveFrame(gen);
+    }
+    if (hit && gen === state.bdGen && state.scanning && !state.paused && !document.hidden) {
+      handleDecoded(hit.text, { result: { format: { formatName: hit.format } } }, false);
+    }
+  } finally { state.bdBusy = false; }
 }
 
 async function stopCurrentScanner() {

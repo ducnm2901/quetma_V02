@@ -8,6 +8,7 @@
   <script src="https://cdn.tailwindcss.com/3.4.16"></script>
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   <!-- OCR: đọc dải số in dưới mã vạch. Chỉ tải worker/core/dữ liệu ở lần dùng đầu tiên. -->
+  <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.8.4/dist/quagga.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
@@ -830,7 +831,7 @@ async function startScanner(useAspectRatio) {
    nhờ đó bỏ được bước "phải đọc trùng 2 lần". */
 function startFastLoop() {
   if (state.bdLoop) return;
-  if (!makeBarcodeDetector()) return;   // máy không có BarcodeDetector → để ZXing làm việc
+  if (!makeBarcodeDetector() && !quaggaLiveReady()) return;
   state.bdLoop = true;
   state.bdGen++;
   const gen = state.bdGen;
@@ -892,19 +893,76 @@ async function detectCropOnce(scale) {
   return null;
 }
 
+/* V02.3: full-frame Quagga fallback, using the verified CameraTest_V2 configuration. */
+let quaggaLiveAt = 0;
+let quaggaPending = null;
+let quaggaLiveBusy = false;
+function quaggaLiveReady() {
+  return typeof Quagga !== 'undefined' && typeof Quagga.decodeSingle === 'function';
+}
+async function quaggaLiveFrame(gen) {
+  if (!quaggaLiveReady() || quaggaLiveBusy || Date.now() - quaggaLiveAt < 450) return null;
+  const video = document.querySelector('#reader video');
+  if (!video || !video.videoWidth || !video.videoHeight || video.readyState < 2) return null;
+  quaggaLiveAt = Date.now();
+  quaggaLiveBusy = true;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0);
+    const src = canvas.toDataURL('image/png');
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Quagga2 timeout')), 8000);
+      const done = r => { clearTimeout(timer); resolve(r); };
+      const fail = e => { clearTimeout(timer); reject(e); };
+      try {
+        const p = Quagga.decodeSingle({src, numOfWorkers:0, locate:true,
+          inputStream:{size:1200}, decoder:{readers:['ean_reader','ean_8_reader','codabar_reader','code_128_reader','code_39_reader','upc_reader','upc_e_reader','i2of5_reader']}}, done);
+        if (p && typeof p.then === 'function') p.then(r => { if (r !== undefined) done(r); }, fail);
+      } catch(e) { fail(e); }
+    });
+    if (gen !== state.bdGen || !state.scanning || state.paused || document.hidden) return null;
+    const cr = result && result.codeResult;
+    if (!cr || !cr.code) return null;
+    const text = String(cr.code), format = cr.format === 'i2of5' ? 'itf' : cr.format;
+    const valid = validateCode(text, format);
+    if (!valid.ok) return null;
+    // Standard EAN/UPC-A: verified checksum permits immediate acceptance.
+    const verified = ((format === 'ean_13' && /^\d{13}$/.test(text)) ||
+      (format === 'ean_8' && /^\d{8}$/.test(text)) ||
+      (format === 'upc_a' && /^\d{12}$/.test(text))) && checkDigitOk(text);
+    // Other 1D types: require two matching reads, allowing slower devices 5 seconds.
+    const now = Date.now();
+    if (!verified && !(quaggaPending && quaggaPending.gen === gen && quaggaPending.text === text && quaggaPending.format === format && now-quaggaPending.at < 5000)) {
+      quaggaPending = {gen,text,format,at:now}; return null;
+    }
+    quaggaPending = null;
+    return {text,format};
+  } catch(e) { console.warn('Quagga live:', e); return null; }
+  finally { quaggaLiveBusy = false; }
+}
+
 async function fastDetectOnce() {
   const now = Date.now();
   if (state.bdBusy || now - state.bdLastAt < 90) return;
   state.bdBusy = true;
   state.bdLastAt = now;
+  const gen = state.bdGen;
   try {
-    // frame gốc trước (gần như không tốn gì), rồi mới tới bản phóng to
-    let hit = await detectCropOnce(1);
-    if (!hit) hit = await detectCropOnce(CROP_SCALE_1D);
-    if (hit) handleDecoded(hit.text, { result: { format: { formatName: hit.format } } }, false);
-  } finally {
-    state.bdBusy = false;
-  }
+    let hit = null;
+    if (state.bd) {
+      hit = await detectCropOnce(1);
+      if (!hit) hit = await detectCropOnce(CROP_SCALE_1D);
+    }
+    if (!hit && gen === state.bdGen && state.scanning && !state.paused && !document.hidden) {
+      hit = await quaggaLiveFrame(gen);
+    }
+    if (hit && gen === state.bdGen && state.scanning && !state.paused && !document.hidden) {
+      handleDecoded(hit.text, { result: { format: { formatName: hit.format } } }, false);
+    }
+  } finally { state.bdBusy = false; }
 }
 
 async function stopCurrentScanner() {
